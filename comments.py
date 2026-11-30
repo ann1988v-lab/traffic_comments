@@ -6,7 +6,8 @@ from telethon import errors, functions, types, utils
 from telethon.sessions import StringSession
 
 from accounts import InputError, disconnect_after_check, error_text, make_client
-from delivery import Runner as BaseRunner, input_peer, pack, prepare as prepare_targets, wait_or_stop
+from delivery import (Runner as BaseRunner, collect_items, input_peer, pack,
+                      prepare as prepare_targets, read_dialogs, wait_or_stop)
 
 
 MODES = {"latest": "Последний пост", "recent": "Несколько последних", "watch": "Следить за новыми"}
@@ -43,8 +44,8 @@ def post_record(channel, post):
             "source": post_link(channel, post["post_id"])}
 
 
-async def latest_posts(client, channel, count):
-    messages = await client.get_messages(input_peer(channel), limit=count * 10 + 10)
+async def latest_posts(client, channel, count, rpc=None):
+    messages = await collect_items(client.iter_messages(input_peer(channel), limit=count * 10 + 10), rpc)
     return group_posts(messages, count)
 
 
@@ -88,12 +89,12 @@ async def linked_discussion(client, channel, dialogs, rpc=None):
     return pack(group, group_id in dialogs, "", "public", getattr(group, "username", "") or "")
 
 
-async def prepare(client, targets, issues=None, mode="latest", post_count=3, prepared=None):
+async def prepare(client, targets, issues=None, mode="latest", post_count=3, prepared=None, rpc=None):
     if mode not in MODES:
         raise InputError("Выберите режим комментирования")
     issues = issues if issues is not None else []
-    channels = await prepare_targets(client, targets, issues)
-    dialogs = {utils.get_peer_id(d.entity): d.entity async for d in client.iter_dialogs()}
+    dialogs = await read_dialogs(client, rpc)
+    channels = await prepare_targets(client, targets, issues, dialogs=dialogs, rpc=rpc)
     result = prepared if prepared is not None else []
     for channel in channels:
         try:
@@ -102,13 +103,13 @@ async def prepare(client, targets, issues=None, mode="latest", post_count=3, pre
             channel["posts"] = []
             channel["joined"] = True
             if mode == "watch":
-                group = await linked_discussion(client, channel, dialogs)
+                group = await linked_discussion(client, channel, dialogs, rpc)
                 channel["discussion_title"] = group["title"]
                 channel["joined"] = group["joined"]
                 result.append(channel)
             else:
                 count = 1 if mode == "latest" else post_count
-                posts = await latest_posts(client, channel, count)
+                posts = await latest_posts(client, channel, count, rpc)
                 if not posts:
                     raise InputError("В канале нет доступных публикаций")
                 result.append(channel)
@@ -118,9 +119,9 @@ async def prepare(client, targets, issues=None, mode="latest", post_count=3, pre
                         if not post["comments_available"]:
                             raise InputError("Telegram не указывает доступные комментарии у этого поста")
                         try:
-                            record.update(await discussion(client, channel, post["post_id"], dialogs))
+                            record.update(await discussion(client, channel, post["post_id"], dialogs, rpc))
                         except (errors.UserNotParticipantError, errors.ChannelPrivateError):
-                            record["discussion"] = await linked_discussion(client, channel, dialogs)
+                            record["discussion"] = await linked_discussion(client, channel, dialogs, rpc)
                             record["reply_id"] = None
                         channel["posts"].append(record)
                         channel["joined"] = all(p["discussion"]["joined"] for p in channel["posts"])
@@ -251,10 +252,8 @@ class Runner(BaseRunner):
             latest = await self.rpc(lambda: client.get_messages(input_peer(channel), limit=1))
             self.store.set_cursor(job, account, channel["raw_id"], latest[0].id if latest else 0)
             return
-        async def read_new():
-            return [message async for message in client.iter_messages(
-                input_peer(channel), min_id=cursor, reverse=True, limit=100)]
-        messages = await self.rpc(read_new)
+        messages = await collect_items(client.iter_messages(
+            input_peer(channel), min_id=cursor, reverse=True, limit=100), self.rpc)
         for post in sorted(group_posts(messages), key=lambda p: p["post_id"]):
             await self.process_post(client, job, account, channel, post, snapshot, dialogs)
         if messages:
@@ -272,9 +271,7 @@ class Runner(BaseRunner):
                 await client.connect()
             if not await self.rpc(client.is_user_authorized):
                 raise InputError("Сессия отозвана. Переподключите аккаунт")
-            async def read_dialogs():
-                return {utils.get_peer_id(d.entity): d.entity async for d in client.iter_dialogs()}
-            dialogs = await self.rpc(read_dialogs)
+            dialogs = await read_dialogs(client, self.rpc)
             for channel in account_plan["items"]:
                 if self.stop.is_set():
                     raise asyncio.CancelledError()
