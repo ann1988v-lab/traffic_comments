@@ -70,8 +70,27 @@ def input_peer(item):
     return types.InputPeerChat(item["raw_id"])
 
 
-async def prepare(client, targets, issues=None):
-    dialogs = {utils.get_peer_id(d.entity): d.entity async for d in client.iter_dialogs()}
+async def collect_items(iterator, rpc=None):
+    items = []
+    iterator = iterator.__aiter__()
+    while True:
+        try:
+            item = await rpc(iterator.__anext__) if rpc else await iterator.__anext__()
+        except StopAsyncIteration:
+            return items
+        items.append(item)
+
+
+async def read_dialogs(client, rpc=None):
+    dialogs = await collect_items(client.iter_dialogs(), rpc)
+    return {utils.get_peer_id(dialog.entity): dialog.entity for dialog in dialogs}
+
+
+async def prepare(client, targets, issues=None, dialogs=None, rpc=None):
+    if dialogs is None:
+        dialogs = await read_dialogs(client, rpc)
+    async def request(operation):
+        return await rpc(operation) if rpc else await operation()
     issues = issues if issues is not None else []
     result = []
     def issue(source, exc, chat_id=None, title=None):
@@ -81,7 +100,7 @@ async def prepare(client, targets, issues=None):
         try:
             kind, value = parse_target(source)
             if kind == "folder":
-                invite = await client(functions.chatlists.CheckChatlistInviteRequest(value))
+                invite = await request(lambda: client(functions.chatlists.CheckChatlistInviteRequest(value)))
                 peers = (list(invite.peers) if hasattr(invite, "peers") else
                          list(invite.missing_peers) + list(invite.already_peers))
                 by_id = {utils.get_peer_id(c): c for c in invite.chats}
@@ -94,7 +113,7 @@ async def prepare(client, targets, issues=None):
                         if isinstance(peer, types.PeerUser):
                             raise InputError("В папке указан личный аккаунт, он пропущен")
                         if entity is None:
-                            entity = await client.get_entity(peer)
+                            entity = await request(lambda: client.get_entity(peer))
                         if utils.get_peer_id(entity) != chat_id:
                             raise InputError("Telegram не вернул данные нужного чата")
                         result.append(pack(entity, chat_id in dialogs, source, kind, value))
@@ -103,7 +122,7 @@ async def prepare(client, targets, issues=None):
                     except Exception as exc:
                         issue(source, exc, chat_id, getattr(entity, "title", None))
             elif kind == "private":
-                invite = await client(functions.messages.CheckChatInviteRequest(value))
+                invite = await request(lambda: client(functions.messages.CheckChatInviteRequest(value)))
                 if isinstance(invite, types.ChatInviteAlready):
                     entity = dialogs.get(utils.get_peer_id(invite.chat)) or invite.chat
                     result.append(pack(entity, True, source, kind, value))
@@ -111,7 +130,7 @@ async def prepare(client, targets, issues=None):
                     result.append({"id": "invite:" + value, "title": invite.title,
                                    "joined": False, "source": source, "kind": kind, "value": value})
             else:
-                entity = await client.get_entity(value)
+                entity = await request(lambda: client.get_entity(value))
                 result.append(pack(entity, utils.get_peer_id(entity) in dialogs, source, kind, value))
         except errors.FloodWaitError:
             raise
