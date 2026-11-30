@@ -607,12 +607,27 @@ class Panel:
                 await self.reset()
             await message.reply_text(error_text(exc) + "\nОтмена: /cancel", reply_markup=MENU if not retry else None)
 
+    async def preview_request(self, operation, message):
+        while True:
+            try:
+                return await operation()
+            except errors.FloodWaitError as exc:
+                seconds = max(1, int(exc.seconds)) + 1
+                try:
+                    await message.reply_text(f"Telegram требует паузу. Жду {seconds} сек. "
+                                             "и продолжу проверку с текущего запроса.")
+                except NetworkError as notice_error:
+                    log_panel_error(None, notice_error, "previewFloodNotice")
+                await asyncio.sleep(seconds)
+
     async def preview(self, message):
         settings = self.store.settings()
         accounts = [a for a in self.store.accounts() if a["selected"]]
         if not accounts or not (settings["message"].strip() or settings.get("media")) or not settings["targets"]:
             raise InputError("Нужны выбранный аккаунт, текст сообщения и ссылки")
         await message.reply_text("Проверяю ссылки и собираю план. Вступлений и отправок пока нет.")
+        async def request(operation):
+            return await self.preview_request(operation, message)
         snapshot = {**settings, "accounts": []}
         lines = []
         total, joins, issue_count = 0, 0, 0
@@ -625,12 +640,12 @@ class Panel:
                 client = make_client(StringSession(payload["session"]), payload["options"])
                 async with asyncio.timeout(35):
                     await client.connect()
-                    if not await client.is_user_authorized():
+                    if not await request(client.is_user_authorized):
                         raise InputError(f"Аккаунт {account['id']}: сессия отозвана")
                 try:
                     async with asyncio.timeout(PREVIEW_TIMEOUT):
                         await prepare(client, settings["targets"], issues, prepared=items,
-                                      mode=settings["mode"], post_count=settings["post_count"])
+                                      mode=settings["mode"], post_count=settings["post_count"], rpc=request)
                 except TimeoutError:
                     issues.append({"id": "preview-timeout", "title": "Проверка списка прервана по времени",
                                    "source": "", "reason": "Не весь список успел провериться за 120 секунд. "
