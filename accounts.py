@@ -18,6 +18,12 @@ class InputError(ValueError):
     pass
 
 
+def account_label(user):
+    name = " ".join(part for part in (user.first_name, user.last_name) if part) or "Аккаунт"
+    username = f"@{user.username}" if user.username else "без username"
+    return f"{name[:45]} · {username} · {user.id}"
+
+
 SESSION_CHECK_TIMEOUT = 30
 
 
@@ -162,7 +168,7 @@ async def validate(client, options=None, expected_user=None):
             raise InputError("User ID не совпадает с аккаунтом сессии")
         payload = {"session": StringSession.save(client.session),
                    "options": options or {"api_id": client.api_id, "api_hash": client.api_hash}}
-        label = (user.first_name or "Аккаунт")[:50] + f" · {user.id}"
+        label = account_label(user)
         return user.id, label, payload
     except (TimeoutError, OSError):
         raise InputError("Не удалось проверить авторизацию сессии. Сервер Telegram не ответил или соединение прервалось.") from None
@@ -197,6 +203,20 @@ def error_text(error):
         "ChatWriteForbiddenError": "У аккаунта нет права писать в этот чат.",
         "MsgIdInvalidError": "Telegram не нашёл указанный пост или сообщение ветки обсуждения. "
                              "Оно могло быть удалено либо недоступно аккаунту.",
+        "UsernameOccupiedError": "Этот username уже занят. Выберите другой.",
+        "UsernameInvalidError": "Telegram не принимает такой username.",
+        "UsernameNotModifiedError": "Такой username уже установлен.",
+        "UsernamePurchaseAvailableError": "Этот username доступен через покупку, выберите обычный свободный.",
+        "AboutTooLongError": "Описание превышает допустимую длину для этого аккаунта.",
+        "FirstNameInvalidError": "Telegram не принимает это имя.",
+        "PhotoInvalidDimensionsError": "Telegram не принимает размеры фото. Попробуйте другое изображение.",
+        "ImageProcessFailedError": "Telegram не смог обработать фото.",
+        "PremiumAccountRequiredError": "Telegram требует Premium для этого действия на аккаунте.",
+        "StoriesTooMuchError": "Достигнут лимит активных сториз аккаунта.",
+        "StorySendFloodWeeklyError": "Достигнут недельный лимит сториз.",
+        "StorySendFloodMonthlyError": "Достигнут месячный лимит сториз.",
+        "VideoDurationInvalidError": "Telegram не принимает длительность этого видео для сториз.",
+        "MediaTypeInvalidError": "Telegram не принимает этот тип файла для сториз.",
         "UserBannedInChannelError": "Аккаунт заблокирован в этом чате.",
         "ChannelPrivateError": "Нет доступа к группе или каналу.",
         "ChatAdminRequiredError": "Для этого действия нужны права администратора.",
