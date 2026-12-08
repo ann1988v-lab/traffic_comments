@@ -21,6 +21,7 @@ from accounts import (InputError, api_options, error_text, from_key, from_sqlite
 from delivery import parse_targets, report_csv
 from comments import MODES, Runner, prepare
 from storage import Store
+from profiles import ProfileEditor
 
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 18 * 1024 * 1024
@@ -34,7 +35,7 @@ def log_panel_error(update, error, operation=None):
             query = getattr(update, "callback_query", None)
             if query:
                 action = str(query.data).split(":", 1)[0]
-                actions = {"menu", "settings", "timing", "modes", "mode", "setting", "set", "custom",
+                actions = {"profile", "menu", "settings", "timing", "modes", "mode", "setting", "set", "custom",
                            "help", "add", "accounts", "toggle", "delete", "remove", "import", "message",
                            "targets", "preview", "run", "resume", "status", "stop", "journal"}
                 operation = "callback/" + (action if action in actions else "unknown")
@@ -64,7 +65,7 @@ def keyboard(rows):
     for row in rows:
         buttons = []
         for label, value in row:
-            style = ("success" if value.startswith(("run:", "resume:")) or value == "preview" else
+            style = ("success" if value.startswith(("run:", "resume:", "profile:apply:")) or value == "preview" else
                      "danger" if value == "stop" or value.startswith(("delete:", "remove:")) else
                      None if value in {"menu", "settings", "help"} else "primary")
             buttons.append(Button(label, callback_data=value, style=style))
@@ -78,6 +79,8 @@ MENU = keyboard([
     [("4 · Режим и настройки", "settings")],
     [("5 · Проверить и запустить", "preview")],
     [("📊 Статус и отчёты", "status"), ("⏹ Стоп", "stop")],
+    [("📷 Фото", "profile:photo"), ("🎬 Сториз", "profile:story")],
+    [("👤 Профили · имя, @username, БИО", "profile:menu")],
     [("❔ Справка", "help")],
 ])
 
@@ -114,6 +117,14 @@ HELP_TEXT = {
               "После неопределённого сетевого сбоя автоматического повторения нет.\n"
               "FloodWait: бот ждёт указанное Telegram время на том же аккаунте. "
               "Общее ограничение аккаунта PeerFlood может прервать задачу. Остановка: «Стоп» или /stop.",
+    "profiles": "ПРОФИЛИ И СТОРИЗ\n«Фото» или «Сториз» → выберите аккаунты → «Продолжить» → "
+                "отправьте файл → подтвердите. Для сториз можно фото или MP4-видео до 60 секунд, до 18 МБ. "
+                "Аудитория выбирается отдельно, срок — 24 часа.\n"
+                "«Профили» позволяет изменить имя, фамилию и БИО выбранных или всех аккаунтов. "
+                "Username меняется по одному аккаунту, поскольку он уникален. «-» очищает username, фамилию или БИО.\n"
+                "Кнопка «Обновить @username» получает актуальные имена и username ранее добавленных аккаунтов. "
+                "Выбор аккаунтов для профиля отдельный от выбора для комментариев. "
+                "Перед редактированием остановите задачу комментариев. Отмена /cancel.",
 }
 
 IMPORT_MENU = keyboard([
@@ -145,6 +156,7 @@ class Panel:
         self.expires = 0
         self.runner = None
         self.expiry_task = None
+        self.profile_editor = ProfileEditor(self, keyboard)
 
     def options(self):
         return api_options(self.meta, self.default_api_id, self.default_api_hash)
@@ -156,6 +168,7 @@ class Panel:
         self.state = None
         self.meta = {}
         self.phone = self.code_hash = self.upload = None
+        self.profile_editor.clear()
 
     def stage(self, value):
         self.state = value
@@ -174,7 +187,8 @@ class Panel:
     async def expire(self):
         while True:
             await asyncio.sleep(30)
-            if self.state and time.monotonic() > self.expires:
+            if (self.state and time.monotonic() > self.expires
+                    and self.profile_editor.phase != "running"):
                 await self.reset()
 
     async def post_stop(self, app):
@@ -261,6 +275,7 @@ class Panel:
             [("Аккаунты: JSON → .session", "help:account")],
             [("Комментарий", "help:message"), ("Каналы", "help:targets")],
             [("Режимы и паузы", "help:settings"), ("Запуск и отчёт", "help:report")],
+            [("Профили, фото и сториз", "help:profiles")],
             [("В меню", "menu")]]))
 
     async def identify(self, update, context):
@@ -297,7 +312,8 @@ class Panel:
             mark = "✅" if account["selected"] else "▫️"
             rows.append([(f"{mark} {account['label']}", f"toggle:{account['id']}"),
                          ("Удалить", f"delete:{account['id']}")])
-        rows += [[("Добавить", "add"), ("В меню", "menu")]]
+        rows += [[("Добавить", "add"), ("Обновить @username", "profile:refresh")],
+                 [("Редактировать профили", "profile:menu"), ("В меню", "menu")]]
         await message.reply_text(
             "Выберите аккаунты для рассылки. ✅ — выбран.\n"
             "Если выбрано несколько, каждый оставит комментарий под выбранными постами.",
@@ -315,7 +331,9 @@ class Panel:
         action = query.data
         message = query.message
         try:
-            if action == "menu":
+            if action.startswith("profile:"):
+                await self.profile_editor.callback(message, action)
+            elif action == "menu":
                 await self.reset()
                 await message.reply_text(self.menu_text(), reply_markup=MENU)
             elif action in {"settings", "timing"}:
@@ -491,6 +509,9 @@ class Panel:
         text = message.text or ""
         data = None
         try:
+            if stage == "profile":
+                await self.profile_editor.content(message)
+                return
             if message.document and stage != "message":
                 if not message.document.file_size or message.document.file_size > MAX_UPLOAD:
                     raise InputError("Размер файла должен быть от 1 байта до 18 МБ")
