@@ -1,11 +1,14 @@
 """Telegram control panel with separate private workspaces for every user."""
 import asyncio
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import io
 import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import time
 
 from dotenv import load_dotenv
@@ -26,6 +29,11 @@ from profiles import ProfileEditor
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 18 * 1024 * 1024
 PREVIEW_TIMEOUT = 120
+LOCAL_TIMEZONE = timezone(timedelta(hours=7))
+
+
+def start_time_label(timestamp):
+    return datetime.fromtimestamp(timestamp, LOCAL_TIMEZONE).strftime("%d.%m.%Y %H:%M:%S") + " (Новосибирск, UTC+7)"
 
 
 def log_panel_error(update, error, operation=None):
@@ -109,7 +117,14 @@ HELP_TEXT = {
                 "Пауза между комментариями и частота проверки задаются отдельными кнопками. "
                 "Новый режим применяется при создании нового плана.",
     "report": "ЗАПУСК И ОТЧЁТ\n«Проверить и запустить» собирает план без отправок и вступлений. "
-              "Проверьте список и нажмите «Запустить». После изменения настроек создайте новый план.\n"
+              "Проверьте список и нажмите «Запустить сейчас» или «Запустить позже». "
+              "Таймер — 15, 30 минут или своё число минут до 7 дней. "
+              "Сохранённый таймер восстанавливается после перезапуска, просроченный запустится при включении. "
+              "Отмена через /stop. Один пользователь может держать одну активную задачу или таймер.\n"
+              "Все выбранные аккаунты выполняют задачу параллельно, пауза между комментариями у каждого своя. "
+              "После изменения настроек создайте новый план. Таймер запускает сохранённый план, "
+              "в режиме последних постов это публикации, выбранные при проверке. "
+              "В режиме новых постов наблюдение начинается в момент срабатывания таймера.\n"
               "Ошибка отдельного поста не останавливает остальные. В конце придут итог и CSV с названиями, "
               "ссылками и причинами ошибок.\nsent — отправлено; failed — не отправлено; "
               "pending — нет подтверждения, проверьте вручную; skipped — пост уже обработан.\n"
@@ -182,6 +197,9 @@ class Panel:
             file.name = f"report-{job_id}.csv"
             await app.bot.send_document(self.owner, file, caption="Отчёт: чаты, статусы и причины ошибок.")
         self.runner = Runner(self.store, notify, reporter)
+        scheduled = self.store.scheduled()
+        if scheduled:
+            self.runner.schedule(scheduled["id"], scheduled["start_at"])
         self.expiry_task = asyncio.create_task(self.expire())
 
     async def expire(self):
@@ -226,6 +244,7 @@ class Panel:
                 f"2. Сообщение: {'✅ сохранено' if ready else 'нужно добавить'}\n"
                 f"3. Ссылок на каналы/папки: {len(settings['targets'])}\n"
                 f"4. Режим — {MODES[settings['mode']]}. Пауза {settings['delay']} сек.\n\n"
+                "Выбранные аккаунты работают параллельно, пауза соблюдается для каждого отдельно.\n"
                 "Нажмите нужный шаг, чтобы изменить его. Затем «Проверить и запустить».\n"
                 "Используйте в обсуждениях, где разрешены ваши комментарии.")
 
@@ -291,7 +310,7 @@ class Panel:
         if allowed(update, self.owner):
             if self.runner.busy:
                 self.runner.stop.set()
-                text = "Останавливаю задачу после текущего запроса к Telegram."
+                text = "Останавливаю задачу или отменяю таймер."
             else:
                 text = "Активной задачи нет."
             await update.effective_message.reply_text(text, reply_markup=MENU)
@@ -300,6 +319,7 @@ class Panel:
         if allowed(update, self.owner):
             jobs = self.store.jobs()
             labels = {"draft": "план готов", "running": "выполняется", "done": "завершена",
+                      "scheduled": "ожидает запуска по таймеру",
                       "stopped": "остановлена", "error": "прервана", "interrupted": "нужно продолжить после перезапуска"}
             text = "Последние задачи:\n" + "\n".join(
                 f"{j['id']} — {labels.get(j['state'], j['state'])}\n{j['detail']}" for j in jobs)
@@ -333,6 +353,25 @@ class Panel:
         try:
             if action.startswith("profile:"):
                 await self.profile_editor.callback(message, action)
+            elif action.startswith("timer:"):
+                job_id = action.split(":")[1]
+                if self.runner.busy or self.store.job(job_id)["state"] != "draft":
+                    raise InputError("Для таймера нужен новый план и отсутствие активной задачи")
+                await self.reset()
+                await message.reply_text("Когда начать задачу?", reply_markup=keyboard([
+                    [("Через 15 минут", f"schedule:{job_id}:15"), ("Через 30 минут", f"schedule:{job_id}:30")],
+                    [("Свой интервал", f"schedule:{job_id}:custom")], [("В меню", "menu")]]))
+            elif action.startswith("schedule:"):
+                _, job_id, minutes = action.split(":")
+                if self.runner.busy or self.store.job(job_id)["state"] != "draft":
+                    raise InputError("Для таймера нужен новый план и отсутствие активной задачи")
+                if minutes == "custom":
+                    await self.reset()
+                    self.stage("schedule:" + job_id)
+                    await message.reply_text("Через сколько минут запустить? Введите целое число от 1 до 10080 "
+                                             "(до 7 дней). Отмена /cancel")
+                else:
+                    await self.set_timer(message, job_id, minutes)
             elif action == "menu":
                 await self.reset()
                 await message.reply_text(self.menu_text(), reply_markup=MENU)
@@ -509,6 +548,9 @@ class Panel:
         text = message.text or ""
         data = None
         try:
+            if stage.startswith("schedule:"):
+                await self.set_timer(message, stage.split(":")[1], text.strip())
+                return
             if stage == "profile":
                 await self.profile_editor.content(message)
                 return
@@ -628,6 +670,16 @@ class Panel:
                 await self.reset()
             await message.reply_text(error_text(exc) + "\nОтмена: /cancel", reply_markup=MENU if not retry else None)
 
+    async def set_timer(self, message, job_id, minutes):
+        if not re.fullmatch(r"[0-9]{1,5}", minutes) or not 1 <= int(minutes) <= 10080:
+            raise InputError("Введите число минут от 1 до 10080")
+        start_at = time.time() + int(minutes) * 60
+        self.runner.schedule(job_id, start_at)
+        self.store.state(job_id, "scheduled", "Запуск " + start_time_label(start_at))
+        await self.reset()
+        await message.reply_text(f"Таймер {job_id} установлен.\nЗапуск {start_time_label(start_at)}.\n"
+                                 "Отмена через «Стоп» или /stop.", reply_markup=MENU)
+
     async def preview_request(self, operation, message):
         while True:
             try:
@@ -713,11 +765,13 @@ class Panel:
             f"Чатов обсуждений со вступлением: до {joins}.\n"
             f"Ошибок проверки: {issue_count} (будут в отчёте, остальные чаты продолжат работу).\n"
             f"Между комментариями: {settings['delay']} сек.\n\n"
+            "Аккаунты будут работать параллельно. Пауза применяется отдельно для каждого.\n"
             f"Текст:\n{settings['message'][:700]}\n\n"
             + (f"Вложение: {'фото' if settings['media']['kind'] == 'photo' else 'видео'}\n\n"
                if settings.get("media") else "") +
             "Нажатие «Запустить» выполнит вступления и запустит выбранный режим комментирования.",
-            reply_markup=keyboard([[("Запустить", f"run:{job_id}"), ("В меню", "menu")]]))
+            reply_markup=keyboard([[("Запустить сейчас", f"run:{job_id}")],
+                                   [("⏰ Запустить позже", f"timer:{job_id}"), ("В меню", "menu")]]))
 
     async def journal(self, message, job_id=None):
         jobs = self.store.jobs()
@@ -767,6 +821,14 @@ class PublicPanel:
             ("start", "Меню"), ("id", "Мой Telegram ID"),
             ("cancel", "Отменить ввод"), ("stop", "Остановить рассылку"),
             ("status", "Статус задач"), ("help", "Справка по использованию")])
+        # Restore timers even when their users have not messaged the bot after restart.
+        for path in (self.root / "users").glob("*/bot.sqlite3"):
+            if not path.parent.name.isdigit():
+                continue
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                scheduled = db.execute("SELECT 1 FROM jobs WHERE state='scheduled' LIMIT 1").fetchone()
+            if scheduled:
+                await self.user_panel(int(path.parent.name), app)
 
     async def user_panel(self, user_id, app):
         if user_id not in self.panels:
