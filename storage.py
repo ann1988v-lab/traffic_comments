@@ -39,7 +39,7 @@ class Store:
         """)
         for table, columns in {
             "deliveries": {"title": "TEXT DEFAULT ''", "source": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''"},
-            "jobs": {"cycle": "INTEGER DEFAULT 0"},
+            "jobs": {"cycle": "INTEGER DEFAULT 0", "start_at": "REAL"},
         }.items():
             present = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
             for column, definition in columns.items():
@@ -123,6 +123,15 @@ class Store:
     def jobs(self):
         return [dict(r) for r in self.db.execute(
             "SELECT id,state,detail,created FROM jobs ORDER BY created DESC LIMIT 10")]
+
+    def schedule(self, job_id, start_at):
+        self.db.execute("UPDATE jobs SET state='scheduled',start_at=?,detail='Ожидает запуска по таймеру' WHERE id=?",
+                        (start_at, job_id))
+        self.db.commit()
+
+    def scheduled(self):
+        row = self.db.execute("SELECT id,start_at FROM jobs WHERE state='scheduled' ORDER BY start_at LIMIT 1").fetchone()
+        return dict(row) if row else None
 
     def state(self, job_id, state, detail=""):
         self.db.execute("UPDATE jobs SET state=?,detail=? WHERE id=?", (state, detail, job_id))
