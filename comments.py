@@ -1,6 +1,8 @@
 """Channel comments addressed to the discussion root of each approved post."""
 import asyncio
+from contextvars import ContextVar
 import io
+import time
 
 from telethon import errors, functions, types, utils
 from telethon.sessions import StringSession
@@ -140,7 +142,47 @@ async def prepare(client, targets, issues=None, mode="latest", post_count=3, pre
 class Runner(BaseRunner):
     def __init__(self, store, notify, reporter=None):
         super().__init__(store, notify, reporter)
-        self.last_action = None
+        self.account_context = ContextVar("comment_account", default=0)
+        self.account_actions = {}
+        self.timer_job = None
+        self.shutting_down = False
+
+    def schedule(self, job_id, start_at):
+        if self.busy:
+            raise InputError("Уже есть активная задача или таймер. Сначала остановите её")
+        if self.store.job(job_id)["state"] not in {"draft", "scheduled"}:
+            raise InputError("Для таймера создайте новый план")
+        self.stop = asyncio.Event()
+        self.job_id = job_id
+        self.timer_job = job_id
+        self.shutting_down = False
+        self.store.schedule(job_id, start_at)
+        self.task = asyncio.create_task(self.wait_for_start(job_id, start_at))
+
+    async def wait_for_start(self, job_id, start_at):
+        try:
+            while time.time() < start_at:
+                await wait_or_stop(self.stop, min(30, max(0, start_at - time.time())))
+            if self.stop.is_set():
+                raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+            if not self.shutting_down:
+                self.store.state(job_id, "stopped", "Таймер отменён пользователем")
+                await self.safe_notify(f"Таймер {job_id} отменён")
+            self.timer_job = None
+            return
+        self.timer_job = None
+        self.store.state(job_id, "running")
+        await self.safe_notify(f"Запуск задачи {job_id} по таймеру")
+        await self.run(job_id)
+
+    async def shutdown(self):
+        if self.timer_job and self.busy:
+            self.shutting_down = True
+            self.stop.set()
+            await self.task
+            return
+        await super().shutdown()
 
     async def rpc(self, operation):
         async def bounded():
@@ -150,13 +192,15 @@ class Runner(BaseRunner):
 
     async def pace(self, delay):
         loop = asyncio.get_running_loop()
-        if self.last_action is not None:
-            remaining = delay - (loop.time() - self.last_action)
+        account = self.account_context.get()
+        last_action = self.account_actions.get(account)
+        if last_action is not None:
+            remaining = delay - (loop.time() - last_action)
             if remaining > 0:
                 await wait_or_stop(self.stop, remaining)
         if self.stop.is_set():
             raise asyncio.CancelledError()
-        self.last_action = loop.time()
+        self.account_actions[account] = loop.time()
 
     async def send(self, client, item, snapshot):
         group = item["discussion"]
@@ -263,6 +307,7 @@ class Runner(BaseRunner):
         if self.stop.is_set():
             raise asyncio.CancelledError()
         account = account_plan["account_id"]
+        context_token = self.account_context.set(account)
         client = None
         try:
             payload = self.store.account(account)
@@ -293,11 +338,25 @@ class Runner(BaseRunner):
             issue = {"id": "account:" + str(account), "title": "Аккаунт " + str(account), "source": ""}
             self.record_failure(job, account, issue, exc)
         finally:
-            if client:
-                await disconnect_after_check(client)
+            try:
+                if client:
+                    await disconnect_after_check(client)
+            finally:
+                self.account_context.reset(context_token)
+
+    async def parallel_pass(self, job, snapshot, initialize=False):
+        tasks = [asyncio.create_task(self.account_pass(job, plan, snapshot, initialize))
+                 for plan in snapshot["accounts"]]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run(self, job_id):
-        self.last_action = None
+        self.account_actions.clear()
         try:
             snapshot = self.store.job(job_id)["snapshot"]
             for account_plan in snapshot["accounts"]:
@@ -306,17 +365,14 @@ class Runner(BaseRunner):
                         self.store.failed(job_id, 0, account_plan["account_id"], issue, issue["reason"])
             if snapshot["mode"] == "watch":
                 # Save all baselines before the first polling pass.
-                for account_plan in snapshot["accounts"]:
-                    await self.account_pass(job_id, account_plan, snapshot, initialize=True)
+                await self.parallel_pass(job_id, snapshot, initialize=True)
                 await self.safe_notify(f"Наблюдение {job_id} запущено. Проверка каждые {snapshot['poll_seconds']} сек.")
                 while True:
                     await wait_or_stop(self.stop, snapshot["poll_seconds"])
-                    for account_plan in snapshot["accounts"]:
-                        await self.account_pass(job_id, account_plan, snapshot)
+                    await self.parallel_pass(job_id, snapshot)
                     self.store.state(job_id, "running", "Наблюдение за новыми постами. " + self.summary(job_id))
             else:
-                for account_plan in snapshot["accounts"]:
-                    await self.account_pass(job_id, account_plan, snapshot)
+                await self.parallel_pass(job_id, snapshot)
                 self.store.progress(job_id, 1)
                 self.store.state(job_id, "done", self.summary(job_id))
         except asyncio.CancelledError:
