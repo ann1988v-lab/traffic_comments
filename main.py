@@ -23,6 +23,7 @@ from accounts import (InputError, api_options, error_text, from_key, from_sqlite
                       from_tdata, make_client, parse_json, validate, disconnect_after_check)
 from delivery import parse_targets, report_csv
 from comments import MODES, Runner, prepare
+from tasks import JobManager
 from storage import Store
 from profiles import ProfileEditor
 
@@ -45,7 +46,8 @@ def log_panel_error(update, error, operation=None):
                 action = str(query.data).split(":", 1)[0]
                 actions = {"profile", "menu", "settings", "timing", "modes", "mode", "setting", "set", "custom",
                            "help", "add", "accounts", "toggle", "delete", "remove", "import", "message",
-                           "targets", "preview", "run", "resume", "status", "stop", "journal"}
+                           "targets", "preview", "run", "resume", "status", "stop", "journal",
+                           "new_task", "stop_job", "stop_all"}
                 operation = "callback/" + (action if action in actions else "unknown")
             else:
                 operation = "message"
@@ -74,7 +76,7 @@ def keyboard(rows):
         buttons = []
         for label, value in row:
             style = ("success" if value.startswith(("run:", "resume:", "profile:apply:")) or value == "preview" else
-                     "danger" if value == "stop" or value.startswith(("delete:", "remove:")) else
+                     "danger" if value in {"stop", "stop_all"} or value.startswith(("delete:", "remove:", "stop_job:")) else
                      None if value in {"menu", "settings", "help"} else "primary")
             buttons.append(Button(label, callback_data=value, style=style))
         result.append(buttons)
@@ -82,6 +84,7 @@ def keyboard(rows):
 
 
 MENU = keyboard([
+    [("➕ Новая задача", "new_task"), ("🗂 Мои задачи", "status")],
     [("1 · Аккаунты", "accounts"), ("➕ Подключить", "add")],
     [("2 · Комментарий", "message"), ("3 · Каналы", "targets")],
     [("4 · Режим и настройки", "settings")],
@@ -120,7 +123,11 @@ HELP_TEXT = {
               "Проверьте список и нажмите «Запустить сейчас» или «Запустить позже». "
               "Таймер — 15, 30 минут или своё число минут до 7 дней. "
               "Сохранённый таймер восстанавливается после перезапуска, просроченный запустится при включении. "
-              "Отмена через /stop. Один пользователь может держать одну активную задачу или таймер.\n"
+              "Можно сохранить несколько независимых задач со своими аккаунтами, каналами, сообщением и таймером. "
+              "После сохранения нажмите «Новая задача» для следующей настройки. "
+              "Задачи на разных аккаунтах работают одновременно; при совпадении аккаунтов следующая ждёт "
+              "завершения предыдущей. У наблюдения за новыми постами нет автоматического завершения. "
+              "Отмена одной задачи — в «Мои задачи». /stop предлагает выбрать задачу или остановить все.\n"
               "Все выбранные аккаунты выполняют задачу параллельно, пауза между комментариями у каждого своя. "
               "После изменения настроек создайте новый план. Таймер запускает сохранённый план, "
               "в режиме последних постов это публикации, выбранные при проверке. "
@@ -196,9 +203,8 @@ class Panel:
             file = io.BytesIO(report_csv(self.store, job_id))
             file.name = f"report-{job_id}.csv"
             await app.bot.send_document(self.owner, file, caption="Отчёт: чаты, статусы и причины ошибок.")
-        self.runner = Runner(self.store, notify, reporter)
-        scheduled = self.store.scheduled()
-        if scheduled:
+        self.runner = JobManager(self.store, notify, reporter)
+        for scheduled in self.store.all_scheduled():
             self.runner.schedule(scheduled["id"], scheduled["start_at"])
         self.expiry_task = asyncio.create_task(self.expire())
 
@@ -245,6 +251,7 @@ class Panel:
                 f"3. Ссылок на каналы/папки: {len(settings['targets'])}\n"
                 f"4. Режим — {MODES[settings['mode']]}. Пауза {settings['delay']} сек.\n\n"
                 "Выбранные аккаунты работают параллельно, пауза соблюдается для каждого отдельно.\n"
+                "Настройки ниже относятся к следующей задаче. Сохранённые планы и таймеры не меняются.\n"
                 "Нажмите нужный шаг, чтобы изменить его. Затем «Проверить и запустить».\n"
                 "Используйте в обсуждениях, где разрешены ваши комментарии.")
 
@@ -308,6 +315,19 @@ class Panel:
 
     async def stop(self, update, context):
         if allowed(update, self.owner):
+            if isinstance(self.runner, JobManager):
+                active = self.runner.active_jobs
+                if not active:
+                    await update.effective_message.reply_text("Активных задач и таймеров нет.", reply_markup=MENU)
+                elif len(active) == 1:
+                    ident = next(iter(active))
+                    self.runner.cancel(ident)
+                    await update.effective_message.reply_text(f"Останавливаю задачу {ident} или отменяю её таймер.", reply_markup=MENU)
+                else:
+                    await update.effective_message.reply_text("Какую задачу остановить? Остальные продолжат работу.",
+                        reply_markup=keyboard([[(f"Остановить {ident}", f"stop_job:{ident}")] for ident in active]
+                                              + [[("Остановить ВСЕ", "stop_all"), ("В меню", "menu")]]))
+                return
             if self.runner.busy:
                 self.runner.stop.set()
                 text = "Останавливаю задачу или отменяю таймер."
@@ -319,11 +339,27 @@ class Panel:
         if allowed(update, self.owner):
             jobs = self.store.jobs()
             labels = {"draft": "план готов", "running": "выполняется", "done": "завершена",
+                      "queued": "ожидает освобождения аккаунта",
                       "scheduled": "ожидает запуска по таймеру",
                       "stopped": "остановлена", "error": "прервана", "interrupted": "нужно продолжить после перезапуска"}
-            text = "Последние задачи:\n" + "\n".join(
-                f"{j['id']} — {labels.get(j['state'], j['state'])}\n{j['detail']}" for j in jobs)
-            await update.effective_message.reply_text(text[:3900] if jobs else "Задач пока нет.", reply_markup=MENU)
+            if not jobs:
+                await update.effective_message.reply_text("Задач пока нет.", reply_markup=MENU)
+            names = {a['id']: a['label'] for a in self.store.accounts()}
+            for offset in range(0, len(jobs), 5):
+                lines, buttons = [], []
+                for j in jobs[offset:offset+5]:
+                    snapshot = self.store.job(j['id'])['snapshot']
+                    accounts = ', '.join(names.get(a['account_id'], str(a['account_id'])) for a in snapshot.get('accounts', []))
+                    lines.append(f"{j['id']} — {labels.get(j['state'], j['state'])}\n"
+                                 f"Аккаунты: {accounts[:350]}\nСсылок в задаче: {len(snapshot.get('targets', []))}\n{j['detail'][:220]}")
+                    row = [(f"Отчёт {j['id']}", f"journal:{j['id']}")]
+                    if j['state'] in {'running', 'scheduled', 'queued'}:
+                        row.append(("Остановить", f"stop_job:{j['id']}"))
+                    elif j['state'] in {'interrupted', 'stopped', 'error'}:
+                        row.append(("Продолжить", f"resume:{j['id']}"))
+                    buttons.append(row)
+                buttons.append([("Новая задача", "new_task"), ("В меню", "menu")])
+                await update.effective_message.reply_text("Мои задачи:\n\n" + '\n\n'.join(lines), reply_markup=keyboard(buttons))
 
     async def account_menu(self, message):
         accounts = self.store.accounts()
@@ -351,20 +387,33 @@ class Panel:
         action = query.data
         message = query.message
         try:
-            if action.startswith("profile:"):
+            if action == "new_task":
+                await self.reset()
+                self.store.reset_draft()
+                await message.reply_text("Начата настройка новой задачи. Выберите аккаунты, сообщение и каналы. "
+                                         "Сохранённые задачи и их таймеры продолжают работать.", reply_markup=MENU)
+            elif action.startswith("stop_job:"):
+                ident = action.split(':')[1]
+                self.runner.cancel(ident)
+                await message.reply_text(f"Останавливаю задачу {ident}. Остальные задачи продолжают работать.", reply_markup=MENU)
+            elif action == "stop_all":
+                self.runner.cancel_all()
+                await message.reply_text("Останавливаю все задачи и отменяю все таймеры.", reply_markup=MENU)
+            elif action.startswith("profile:"):
                 await self.profile_editor.callback(message, action)
             elif action.startswith("timer:"):
                 job_id = action.split(":")[1]
-                if self.runner.busy or self.store.job(job_id)["state"] != "draft":
-                    raise InputError("Для таймера нужен новый план и отсутствие активной задачи")
+                if self.store.job(job_id)["state"] != "draft":
+                    raise InputError("Для таймера нужен новый план")
                 await self.reset()
                 await message.reply_text("Когда начать задачу?", reply_markup=keyboard([
                     [("Через 15 минут", f"schedule:{job_id}:15"), ("Через 30 минут", f"schedule:{job_id}:30")],
+                    [("Через 60 минут", f"schedule:{job_id}:60"), ("Через 120 минут", f"schedule:{job_id}:120")],
                     [("Свой интервал", f"schedule:{job_id}:custom")], [("В меню", "menu")]]))
             elif action.startswith("schedule:"):
                 _, job_id, minutes = action.split(":")
-                if self.runner.busy or self.store.job(job_id)["state"] != "draft":
-                    raise InputError("Для таймера нужен новый план и отсутствие активной задачи")
+                if self.store.job(job_id)["state"] != "draft":
+                    raise InputError("Для таймера нужен новый план")
                 if minutes == "custom":
                     await self.reset()
                     self.stage("schedule:" + job_id)
@@ -422,15 +471,18 @@ class Panel:
                 self.store.toggle(int(action.split(":")[1]))
                 await self.account_menu(message)
             elif action.startswith("delete:"):
-                if self.runner.busy:
-                    raise InputError("Сначала остановите выполняющуюся задачу")
                 account_id = int(action.split(":")[1])
+                if ((isinstance(self.runner, JobManager) and self.runner.uses_account(account_id))
+                        or (not isinstance(self.runner, JobManager) and self.runner.busy)):
+                    raise InputError("Аккаунт используется сохранённой активной задачей или таймером. Сначала остановите эту задачу")
                 await message.reply_text("Удалить аккаунт из панели? Вход в Telegram не будет отозван.",
                     reply_markup=keyboard([[("Удалить", f"remove:{account_id}"), ("Отмена", "accounts")]]))
             elif action.startswith("remove:"):
-                if self.runner.busy:
-                    raise InputError("Сначала остановите выполняющуюся задачу")
-                self.store.delete_account(int(action.split(":")[1]))
+                account_id = int(action.split(":")[1])
+                if ((isinstance(self.runner, JobManager) and self.runner.uses_account(account_id))
+                        or (not isinstance(self.runner, JobManager) and self.runner.busy)):
+                    raise InputError("Сначала остановите задачи и таймеры этого аккаунта")
+                self.store.delete_account(account_id)
                 await self.account_menu(message)
             elif action.startswith("import:"):
                 await self.reset()
@@ -466,13 +518,14 @@ class Panel:
                 await message.reply_text(prompts[action] + "\nОтмена: /cancel",
                                          reply_markup=keyboard([[("← В меню", "menu")]]))
             elif action == "preview":
-                if self.runner.busy:
-                    raise InputError("Сначала остановите выполняющуюся задачу")
                 await self.reset()
-                await self.preview(message)
+                if isinstance(self.runner, JobManager):
+                    accounts = [a['id'] for a in self.store.accounts() if a['selected']]
+                    async with self.runner.preview_accounts(accounts):
+                        await self.preview(message)
+                else:
+                    await self.preview(message)
             elif action.startswith(("run:", "resume:")):
-                if self.runner.busy:
-                    raise InputError("Уже выполняется задача")
                 job_id = action.split(":")[1]
                 job = self.store.job(job_id)
                 if action.startswith("run:") and job["state"] != "draft":
@@ -481,16 +534,6 @@ class Panel:
                 await message.reply_text(f"Задача {job_id} запущена. Остановка: /stop")
             elif action == "status":
                 await self.status(update, context)
-                rows = []
-                for job in self.store.jobs():
-                    row = [(f"Журнал {job['id']}", f"journal:{job['id']}")]
-                    if job["state"] in {"interrupted", "stopped", "error"}:
-                        row.append(("Продолжить", f"resume:{job['id']}"))
-                    rows.append(row)
-                if rows:
-                    await message.reply_text(
-                        "Продолжение пропустит sent и pending. Сначала проверьте pending в журнале: "
-                        "после сетевого сбоя сообщение могло быть отправлено.", reply_markup=keyboard(rows))
             elif action == "stop":
                 await self.stop(update, context)
             elif action == "journal":
@@ -678,7 +721,8 @@ class Panel:
         self.store.state(job_id, "scheduled", "Запуск " + start_time_label(start_at))
         await self.reset()
         await message.reply_text(f"Таймер {job_id} установлен.\nЗапуск {start_time_label(start_at)}.\n"
-                                 "Отмена через «Стоп» или /stop.", reply_markup=MENU)
+                                 "Можно нажать «Новая задача» и настроить другой аккаунт, список и время. "
+                                 "Этот таймер и план не изменятся. Отмена — в «Мои задачи».", reply_markup=MENU)
 
     async def preview_request(self, operation, message):
         while True:
