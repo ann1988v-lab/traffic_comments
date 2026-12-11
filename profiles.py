@@ -15,10 +15,44 @@ ACTIONS = {"photo": "Фото профиля", "story": "Сториз", "usernam
 MAX_MEDIA = 18 * 1024 * 1024
 
 
+async def update_about(client, text):
+    """Verify UserFull.about: UpdateProfile returns User, which has no BIO field."""
+    result = await client(functions.account.UpdateProfileRequest(about=text))
+    for attempt in range(2):
+        try:
+            full = await client(functions.users.GetFullUserRequest(types.InputUserSelf()))
+            current = getattr(full.full_user, "about", None) or ""
+            if current == text:
+                return result
+            # Allow the updated full profile a moment to become visible before
+            # repeating an idempotent write. Never clear BIO or alter names.
+            await asyncio.sleep(0.7)
+            full = await client(functions.users.GetFullUserRequest(types.InputUserSelf()))
+            current = getattr(full.full_user, "about", None) or ""
+        except (errors.FloodWaitError, errors.PeerFloodError):
+            raise
+        except Exception as exc:
+            raise InputError("Запрос изменения БИО отправлен, но проверить сохранение не удалось. "
+                             "Проверьте описание в Telegram перед повтором. "
+                             f"Причина: {type(exc).__name__}") from None
+        if current == text:
+            return result
+        if attempt == 0 and text and not current:
+            # Some updates may not yet be reflected for an initially empty BIO.
+            # Retry once only while it is still empty; do not overwrite a
+            # different nonempty value saved concurrently by another client.
+            result = await client(functions.account.UpdateProfileRequest(about=text))
+            continue
+        raise InputError("Telegram не подтвердил сохранение БИО: прочитанное описание отличается "
+                         "от отправленного. Проверьте профиль в Telegram; успех не подтверждён.")
+
+
 async def apply_change(client, action, value):
     if action == "username":
         return await client(functions.account.UpdateUsernameRequest(value["text"]))
-    if action in {"first_name", "last_name", "about"}:
+    if action == "about":
+        return await update_about(client, value["text"])
+    if action in {"first_name", "last_name"}:
         return await client(functions.account.UpdateProfileRequest(**{action: value["text"]}))
     with io.BytesIO(value["data"]) as file:
         file.name = "upload.mp4" if value["kind"] == "video" else "upload.jpg"
