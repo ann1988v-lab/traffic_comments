@@ -46,7 +46,7 @@ class Store:
                 if column not in present:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         self.db.execute("UPDATE jobs SET state='interrupted',detail='Процесс перезапущен' "
-                        "WHERE state='running'")
+                        "WHERE state IN ('running','queued')")
         self.db.commit()
         # Detect a wrong encryption key before starting to overwrite any settings.
         for table, column in (("settings", "value"), ("accounts", "secret"), ("jobs", "snapshot")):
@@ -122,7 +122,14 @@ class Store:
 
     def jobs(self):
         return [dict(r) for r in self.db.execute(
-            "SELECT id,state,detail,created FROM jobs ORDER BY created DESC LIMIT 10")]
+            "SELECT id,state,detail,created,start_at FROM jobs "
+            "WHERE state IN ('running','scheduled','queued') OR id IN "
+            "(SELECT id FROM jobs ORDER BY created DESC LIMIT 10) ORDER BY created DESC")]
+
+    def reset_draft(self):
+        self.set_settings(dict(DEFAULTS))
+        self.db.execute("UPDATE accounts SET selected=0")
+        self.db.commit()
 
     def schedule(self, job_id, start_at):
         self.db.execute("UPDATE jobs SET state='scheduled',start_at=?,detail='Ожидает запуска по таймеру' WHERE id=?",
@@ -132,6 +139,10 @@ class Store:
     def scheduled(self):
         row = self.db.execute("SELECT id,start_at FROM jobs WHERE state='scheduled' ORDER BY start_at LIMIT 1").fetchone()
         return dict(row) if row else None
+
+    def all_scheduled(self):
+        return [dict(r) for r in self.db.execute(
+            "SELECT id,start_at FROM jobs WHERE state='scheduled' ORDER BY start_at,created")]
 
     def state(self, job_id, state, detail=""):
         self.db.execute("UPDATE jobs SET state=?,detail=? WHERE id=?", (state, detail, job_id))
